@@ -80,6 +80,7 @@ enum rpc_cmd {
     RPC_CMD_COMM_ALLREDUCE,
     RPC_CMD_COMM_FREE,
     RPC_CMD_SUPPORTS_OP,
+    RPC_CMD_COPY_TENSOR_ASYNC,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -112,6 +113,7 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
+        case RPC_CMD_COPY_TENSOR_ASYNC: return "COPY_TENSOR_ASYNC";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -317,6 +319,7 @@ RPC_MSG_TYPES(RPC_CMD_SET_TENSOR_HASH,   rpc_msg_set_tensor_hash_req,   rpc_msg_
 RPC_MSG_TYPES(RPC_CMD_GET_TENSOR,        rpc_msg_get_tensor_req,        std::vector<uint8_t>);
 RPC_MSG_TYPES(RPC_CMD_GET_TENSOR_2D,     rpc_msg_tensor_2d_req,         std::vector<uint8_t>);
 RPC_MSG_TYPES(RPC_CMD_COPY_TENSOR,       rpc_msg_copy_tensor_req,       rpc_msg_copy_tensor_rsp);
+RPC_MSG_TYPES(RPC_CMD_COPY_TENSOR_ASYNC, rpc_msg_copy_tensor_req,       void);
 RPC_MSG_TYPES(RPC_CMD_GRAPH_RECOMPUTE,   rpc_msg_graph_recompute_req,   void);
 RPC_MSG_TYPES(RPC_CMD_COMM_INIT,         rpc_msg_comm_init_req,         rpc_msg_comm_init_rsp);
 RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE,    rpc_msg_comm_allreduce_req,    void);
@@ -1289,6 +1292,24 @@ static void ggml_backend_rpc_get_tensor_async(ggml_backend_t backend, const ggml
     ctx->dispatcher->send_async(RPC_CMD_GET_TENSOR, request, sizeof(*request), data, size);
 }
 
+static bool ggml_backend_rpc_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (!ggml_backend_is_rpc(backend_src) || !ggml_backend_buffer_is_rpc(src->buffer) || !ggml_backend_buffer_is_rpc(dst->buffer)) {
+        return false;
+    }
+    ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend_dst->context;
+    ggml_backend_rpc_context * src_ctx = (ggml_backend_rpc_context *)backend_src->context;
+    ggml_backend_rpc_buffer_context * src_buf_ctx = (ggml_backend_rpc_buffer_context *)src->buffer->context;
+    ggml_backend_rpc_buffer_context * dst_buf_ctx = (ggml_backend_rpc_buffer_context *)dst->buffer->context;
+    if (src_ctx->dispatcher != ctx->dispatcher || src_buf_ctx->dispatcher != ctx->dispatcher || dst_buf_ctx->dispatcher != ctx->dispatcher) {
+        return false;
+    }
+    LOG_DBG2("[%s] src: %s -> dst: %s\n", __func__, rpc_log_format_tensor(src).c_str(), rpc_log_format_tensor(dst).c_str());
+    // the server processes the commands of a connection in order, so the copy runs after
+    // the pending work of backend_src and before the next work of backend_dst without a reply
+    ctx->dispatcher->call_async<RPC_CMD_COPY_TENSOR_ASYNC>({ serialize_tensor(src), serialize_tensor(dst) });
+    return true;
+}
+
 static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
     rpc_ctx->dispatcher->synchronize();
@@ -1404,7 +1425,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
     /* .get_tensor_async        = */ ggml_backend_rpc_get_tensor_async,
     /* .set_tensor_2d_async     = */ ggml_backend_rpc_set_tensor_2d_async,
     /* .get_tensor_2d_async     = */ ggml_backend_rpc_get_tensor_2d_async,
-    /* .cpy_tensor_async        = */ NULL,
+    /* .cpy_tensor_async        = */ ggml_backend_rpc_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_rpc_synchronize,
     /* .graph_plan_create       = */ NULL,
     /* .graph_plan_free         = */ NULL,
@@ -1612,6 +1633,7 @@ public:
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
+    bool copy_tensor_async(const rpc_msg_copy_tensor_req & request);
     bool graph_compute(const std::vector<uint8_t> & input);
     bool graph_recompute(const rpc_msg_graph_recompute_req & request);
     bool comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response);
@@ -2199,6 +2221,15 @@ bool rpc_server::get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vecto
 }
 
 bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response) {
+    if (!copy_tensor_async(request)) {
+        return false;
+    }
+    response.result = 1;
+    return true;
+}
+
+// the copy itself is synchronous; the client does not wait for a reply
+bool rpc_server::copy_tensor_async(const rpc_msg_copy_tensor_req & request) {
     sync_all_backends();
     ggml_context * ctx = request_ctx();
 
@@ -2224,7 +2255,6 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_co
         ggml_backend_tensor_get(src, staging.data(), 0, src_size);
         ggml_backend_tensor_set(dst, staging.data(), 0, src_size);
     }
-    response.result = 1;
     return true;
 }
 
@@ -2802,6 +2832,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_GET_TENSOR:        ok = rpc_serve<RPC_CMD_GET_TENSOR>       (sock, server, &rpc_server::get_tensor);        break;
                 case RPC_CMD_GET_TENSOR_2D:     ok = rpc_serve<RPC_CMD_GET_TENSOR_2D>    (sock, server, &rpc_server::get_tensor_2d);     break;
                 case RPC_CMD_COPY_TENSOR:       ok = rpc_serve<RPC_CMD_COPY_TENSOR>      (sock, server, &rpc_server::copy_tensor);       break;
+                case RPC_CMD_COPY_TENSOR_ASYNC: ok = rpc_serve<RPC_CMD_COPY_TENSOR_ASYNC>(sock, server, &rpc_server::copy_tensor_async); break;
                 case RPC_CMD_GRAPH_RECOMPUTE:   ok = rpc_serve<RPC_CMD_GRAPH_RECOMPUTE>  (sock, server, &rpc_server::graph_recompute);   break;
                 case RPC_CMD_COMM_INIT:         ok = rpc_serve<RPC_CMD_COMM_INIT>        (sock, server, &rpc_server::comm_init);         break;
                 case RPC_CMD_COMM_ALLREDUCE:    ok = rpc_serve<RPC_CMD_COMM_ALLREDUCE>   (sock, server, &rpc_server::comm_allreduce);    break;
