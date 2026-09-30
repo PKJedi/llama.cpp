@@ -2175,7 +2175,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    if (use_mmap_buffer) {
+    // mappings made only to read tensors for non-host buffers are not needed after loading
+    if (use_mmap_buffer && (ml.use_mmap || ml.lazy.any())) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
