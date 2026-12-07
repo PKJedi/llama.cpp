@@ -1290,24 +1290,34 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
 }
 
 // adds the tensor after its sources and view_src, so that the server can build the graph in one pass
-static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
-    if (tensor == nullptr) {
+// iterative, because the sources of a split input from an earlier split on the same backend
+// reach back through the whole model graph, which overflows the 1 MB default stack on Windows
+static void add_tensor(ggml_tensor * root, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors,
+                       std::unordered_set<ggml_tensor*> & visited, std::vector<std::pair<ggml_tensor *, int>> & stack) {
+    if (root == nullptr || !visited.insert(root).second) {
         return;
     }
-    if (visited.find(tensor) != visited.end()) {
-        return;
+    // the children of a tensor are src[0..GGML_MAX_SRC-1] and then view_src
+    stack.emplace_back(root, 0);
+    while (!stack.empty()) {
+        ggml_tensor * tensor = stack.back().first;
+        const int     next   = stack.back().second;
+        if (next <= GGML_MAX_SRC) {
+            stack.back().second++;
+            ggml_tensor * child = next < GGML_MAX_SRC ? tensor->src[next] : tensor->view_src;
+            if (child != nullptr && visited.insert(child).second) {
+                stack.emplace_back(child, 0);
+            }
+            continue;
+        }
+        stack.pop_back();
+        rpc_tensor result = serialize_tensor(tensor, dispatcher);
+        const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
+        if (hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
+            result.use_count = cgraph->use_counts[hash_pos];
+        }
+        tensors.push_back(result);
     }
-    visited.insert(tensor);
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited);
-    }
-    add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited);
-    rpc_tensor result = serialize_tensor(tensor, dispatcher);
-    const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
-    if (hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
-        result.use_count = cgraph->use_counts[hash_pos];
-    }
-    tensors.push_back(result);
 }
 
 // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
@@ -1315,8 +1325,9 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
     const uint32_t n_nodes = cgraph->n_nodes;
     std::vector<rpc_tensor> tensors;
     std::unordered_set<ggml_tensor*> visited;
+    std::vector<std::pair<ggml_tensor *, int>> stack;
     for (uint32_t i = 0; i < n_nodes; i++) {
-        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
+        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited, stack);
     }
     const uint32_t n_tensors = tensors.size();
     rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
